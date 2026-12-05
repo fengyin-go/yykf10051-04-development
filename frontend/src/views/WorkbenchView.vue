@@ -60,6 +60,14 @@
             >
               {{ action }}
             </button>
+            <button
+              class="link"
+              type="button"
+              :data-testid="`detail-${row.id}`"
+              @click="openDetail(row)"
+            >
+              详情
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -69,6 +77,61 @@
         </tr>
       </tbody>
     </table></div>
+
+    <div v-if="actionRow" class="modal-backdrop" data-testid="action-modal">
+      <form class="modal" @submit.prevent="submitActorAction">
+        <h3>{{ pendingAction }} · {{ meta.entity }}{{ actionRow[meta.fields[0]] ?? actionRow.id }}</h3>
+        <label class="create-field">
+          <span>操作人</span>
+          <input v-model="actor" data-testid="action-actor" placeholder="单位-姓名，如 检测队-张三" required />
+        </label>
+        <label class="create-field">
+          <span>接收方</span>
+          <input v-model="actionTargetName" data-testid="action-target" placeholder="申请交接时填写，如 实验室-李四" />
+        </label>
+        <label class="create-field">
+          <span>备注</span>
+          <input v-model="actionRemark" data-testid="action-remark" placeholder="复核材料说明或交检结论" />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="actionRow = null">取消</button>
+          <button class="btn primary" data-testid="action-submit" type="submit" :disabled="acting">
+            {{ acting ? '提交中…' : `确认${pendingAction}` }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="detail" class="modal-backdrop" data-testid="detail-modal">
+      <div class="modal detail-modal">
+        <h3>{{ meta.entity }}详情 · {{ detail[meta.fields[0]] ?? detail.id }}</h3>
+        <div class="detail-body">
+          <template v-for="[key, value] in detailEntries" :key="key">
+            <div v-if="isRecordList(value)" class="detail-block">
+              <h4>{{ key }}</h4>
+              <table class="data-table">
+                <thead>
+                  <tr><th v-for="col in listColumns(value)" :key="col">{{ col }}</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(item, idx) in value" :key="idx">
+                    <td v-for="col in listColumns(value)" :key="col">{{ formatValue(item[col]) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-else-if="isRecord(value)" class="detail-block">
+              <h4>{{ key }}</h4>
+              <p v-for="(v, k) in value" :key="k" class="detail-line"><b>{{ k }}</b>：{{ formatValue(v) }}</p>
+            </div>
+            <p v-else class="detail-line"><b>{{ key }}</b>：{{ formatValue(value) }}</p>
+          </template>
+        </div>
+        <div class="page-actions">
+          <button class="btn" type="button" data-testid="detail-close" @click="detail = null">关闭</button>
+        </div>
+      </div>
+    </div>
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
@@ -99,6 +162,7 @@ import { computed, onMounted, ref } from 'vue'
 import {
   createEntry,
   downloadEntries,
+  getEntry,
   listEntries,
   moduleMeta,
   runAction as applyAction,
@@ -115,13 +179,22 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const actionRow = ref<EntryRow | null>(null)
+const pendingAction = ref('')
+const actor = ref('')
+const actionTargetName = ref('')
+const actionRemark = ref('')
+const acting = ref(false)
+const detail = ref<EntryRow | null>(null)
+const doneStatus = meta.statuses.includes('已确认')
+  ? '已确认'
+  : meta.statuses.includes('已放行')
+    ? '已放行'
+    : meta.statuses[meta.statuses.length - 1]
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
-  {
-    label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === (meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1])).length,
-  },
+  { label: meta.metrics[2], value: rows.value.filter((row) => row.status === doneStatus).length },
 ])
 const statusSummary = computed(() =>
   meta.statuses.map((status) => ({
@@ -165,15 +238,82 @@ async function submitCreate() {
   }
 }
 
-async function runAction(action: string, row: EntryRow) {
+function runAction(action: string, row: EntryRow) {
+  if (meta.needsActor) {
+    pendingAction.value = action
+    actionRow.value = row
+    actor.value = ''
+    actionTargetName.value = ''
+    actionRemark.value = ''
+    return
+  }
+  void submitAction(action, row, {})
+}
+
+async function submitActorAction() {
+  if (!actionRow.value) return
+  acting.value = true
+  try {
+    await submitAction(pendingAction.value, actionRow.value, {
+      actor: actor.value,
+      target: actionTargetName.value,
+      remark: actionRemark.value,
+    })
+  } finally {
+    acting.value = false
+  }
+}
+
+async function submitAction(
+  action: string,
+  row: EntryRow,
+  extra: { actor?: string; target?: string; remark?: string },
+) {
   errorMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    const result = await applyAction(meta.key, Number(row.id), action, extra)
     if (!result.ok) throw new Error(result.message)
+    actionRow.value = null
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
+}
+
+const detailEntries = computed(() => Object.entries(detail.value ?? {}))
+
+async function openDetail(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    detail.value = await getEntry(meta.key, Number(row.id))
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '详情读取失败'
+  }
+}
+
+function isRecordList(value: unknown): value is Record<string, unknown>[] {
+  return Array.isArray(value) && value.length > 0 && typeof value[0] === 'object' && value[0] !== null
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function listColumns(list: Record<string, unknown>[]): string[] {
+  const columns: string[] = []
+  for (const item of list) {
+    for (const key of Object.keys(item)) {
+      if (!columns.includes(key)) columns.push(key)
+    }
+  }
+  return columns
+}
+
+function formatValue(value: unknown): string {
+  if (value === null || value === undefined || value === '') return '—'
+  if (Array.isArray(value)) return value.length ? JSON.stringify(value) : '—'
+  if (typeof value === 'object') return JSON.stringify(value)
+  return String(value)
 }
 
 let requestNumber = 0
